@@ -79,6 +79,28 @@ export async function sendMedia(
   return sendMessage(ws, to, parts, service);
 }
 
+const UPGRADE_NEXT_URL = "https://www.clawmessenger.com/billing?upgrade=next";
+
+function formatSendError(resp: Record<string, unknown>, fallback: string): Error {
+  const base =
+    typeof resp.error === "string" && resp.error.trim().length > 0 ? resp.error.trim() : fallback;
+  const upgradeUrl =
+    typeof resp.upgradeUrl === "string" && resp.upgradeUrl.trim().length > 0
+      ? resp.upgradeUrl.trim()
+      : undefined;
+  const errorCode = typeof resp.errorCode === "string" ? resp.errorCode : "";
+  if (upgradeUrl && !base.includes(upgradeUrl)) {
+    return new Error(`${base} Upgrade: ${upgradeUrl}`);
+  }
+  if (
+    (errorCode === "phone_route_limit_reached" || errorCode === "monthly_message_limit_reached") &&
+    !base.includes("clawmessenger.com/billing")
+  ) {
+    return new Error(`${base} Upgrade: ${UPGRADE_NEXT_URL}`);
+  }
+  return new Error(base);
+}
+
 export async function sendMessage(
   ws: WsClient,
   to: string,
@@ -101,7 +123,7 @@ export async function sendMessage(
     return sendResultFromResponse(resp);
   }
 
-  throw new Error((resp.error as string) ?? "Send failed");
+  throw formatSendError(resp, "Send failed");
 }
 
 // -- Group send functions --
@@ -145,7 +167,7 @@ async function sendGroupMessage(
     return sendResultFromResponse(resp, chatId);
   }
 
-  throw new Error((resp.error as string) ?? "Group send failed");
+  throw formatSendError(resp, "Group send failed");
 }
 
 export async function sendToNewGroup(
@@ -173,7 +195,7 @@ export async function sendToNewGroup(
     return sendResultFromResponse(resp);
   }
 
-  throw new Error((resp.error as string) ?? "Group creation failed");
+  throw formatSendError(resp, "Group creation failed");
 }
 
 function sendResultFromResponse(

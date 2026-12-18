@@ -390,6 +390,8 @@ export const clawMessengerPlugin: ChannelPlugin<ResolvedAccount> = {
 
       const runtime = getRuntime();
 
+      let fatalHandler: ((code: number, reason: string) => void) | null = null;
+
       const ws = new WsClient({
         serverUrl,
         apiKey,
@@ -406,6 +408,9 @@ export const clawMessengerPlugin: ChannelPlugin<ResolvedAccount> = {
         },
         onDisconnect: () => {
           ctx.log?.warn?.(`[${resolvedAccountId}] Disconnected from claw-messenger`);
+        },
+        onFatalError: (code, reason) => {
+          fatalHandler?.(code, reason);
         },
         onMessage: async (data) => {
           if (isInboundMessageEvent(data)) {
@@ -436,7 +441,7 @@ export const clawMessengerPlugin: ChannelPlugin<ResolvedAccount> = {
       ws.connect();
       wsClients.set(resolvedAccountId, ws);
 
-      return new Promise<void>((resolve) => {
+      return new Promise<void>((resolve, reject) => {
         let stopped = false;
         const stopHandler = () => {
           if (stopped) return;
@@ -446,6 +451,15 @@ export const clawMessengerPlugin: ChannelPlugin<ResolvedAccount> = {
           wsClients.delete(resolvedAccountId);
           ctx.abortSignal?.removeEventListener("abort", stopHandler);
           resolve();
+        };
+
+        fatalHandler = (code, reason) => {
+          if (stopped) return;
+          stopped = true;
+          ctx.log?.error?.(`[${resolvedAccountId}] Fatal WebSocket close (code=${code}): ${reason}`);
+          wsClients.delete(resolvedAccountId);
+          ctx.abortSignal?.removeEventListener("abort", stopHandler);
+          reject(new Error(`Claw Messenger connection stopped (code=${code}): ${reason}`));
         };
 
         if (ctx.abortSignal?.aborted) {

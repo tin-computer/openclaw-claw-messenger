@@ -34,11 +34,17 @@ export interface WsClientOptions {
   onMessage: MessageHandler;
   onConnect?: () => void;
   onDisconnect?: () => void;
+  onFatalError?: (code: number, reason: string) => void;
   log?: (msg: string) => void;
+  /** Optional overrides for reconnect timing (used in tests). */
+  baseReconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  rateLimitReconnectDelayMs?: number;
 }
 
-const MAX_RECONNECT_DELAY_MS = 30_000;
-const MAX_RECONNECT_ATTEMPTS = 50;
+const DEFAULT_BASE_RECONNECT_DELAY_MS = 1_000;
+const DEFAULT_MAX_RECONNECT_DELAY_MS = 60_000;
+const DEFAULT_RATE_LIMIT_RECONNECT_DELAY_MS = 30_000;
 const MAX_DIAGNOSTIC_ENTRIES = 50;
 
 interface DiagnosticEntry {
@@ -65,12 +71,25 @@ export function closeNoticeOf(
   return { code, reason: typeof data.message === "string" ? data.message : "" };
 }
 
-/** Close codes that indicate the client should NOT reconnect. */
-const NO_RECONNECT_CODES = new Set([
-  1008, // Policy violation — connection limit reached (evicted)
+/** Close codes that always indicate the client should NOT reconnect. */
+const ALWAYS_FATAL_CLOSE_CODES = new Set([
   4001, // Auth failure: missing/invalid/revoked key, or tenant not found
   4003, // Subscription inactive (cancelled/expired)
 ]);
+
+/**
+ * Returns true when a close code/reason represents a permanent stop rather than
+ * a transient disconnect or rate-limit cooldown. Code 1008 is fatal only for
+ * connection-limit evictions or replacement; other 1008 closes retry with backoff.
+ */
+export function isFatalClose(code: number, reason: string): boolean {
+  if (ALWAYS_FATAL_CLOSE_CODES.has(code)) return true;
+  if (code === 1008) {
+    const lower = reason.toLowerCase();
+    return lower.includes("connection limit") || lower.includes("replaced");
+  }
+  return false;
+}
 
 export class WsClient {
   private ws: WebSocket | null = null;
@@ -256,21 +275,20 @@ export class WsClient {
       this.opts.onDisconnect?.();
       if (this.stopped) return;
 
-      if (NO_RECONNECT_CODES.has(event.code)) {
+      if (isFatalClose(event.code, event.reason)) {
         this.opts.log?.(`Not reconnecting (code=${event.code}: ${event.reason})`);
         this._logDiagnostic({ ts: new Date().toISOString(), type: "evicted", code: event.code, reason: event.reason });
         this.stopped = true;
-        return;
-      }
-
-      if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
-        this.opts.log?.(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached — giving up`);
-        this.stopped = true;
+        this.opts.onFatalError?.(event.code, event.reason);
         return;
       }
 
       this._logDiagnostic({ ts: new Date().toISOString(), type: "disconnect", code: event.code, reason: event.reason });
-      this._scheduleReconnect();
+      const minDelayMs =
+        event.code === 1008
+          ? (this.opts.rateLimitReconnectDelayMs ?? DEFAULT_RATE_LIMIT_RECONNECT_DELAY_MS)
+          : 0;
+      this._scheduleReconnect(minDelayMs);
     };
 
     ws.onerror = (event) => {
@@ -359,11 +377,16 @@ export class WsClient {
     this.pendingRequests.clear();
   }
 
-  private _scheduleReconnect(): void {
-    const delay = Math.min(
-      1000 * Math.pow(2, this.reconnectAttempt),
-      MAX_RECONNECT_DELAY_MS,
+  private _scheduleReconnect(minDelayMs = 0): void {
+    const baseDelayMs = this.opts.baseReconnectDelayMs ?? DEFAULT_BASE_RECONNECT_DELAY_MS;
+    const maxDelayMs = this.opts.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_DELAY_MS;
+    const expDelay = Math.min(
+      baseDelayMs * Math.pow(2, Math.min(this.reconnectAttempt, 20)),
+      maxDelayMs,
     );
+    const bounded = Math.max(expDelay, minDelayMs);
+    const jitterFactor = 0.8 + Math.random() * 0.4;
+    const delay = Math.max(0, Math.round(bounded * jitterFactor));
     this.opts.log?.(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempt + 1})`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectAttempt++;
